@@ -134,7 +134,12 @@ const SETTINGS_KEY = "rewriteSettings";
 // public /verify endpoint with the license key, never the secret itself.
 // ---------------------------------------------------------------------------
 const LICENSE_CONFIG = {
-  trialDays: 90,
+  // 신규 설치자(firstRunUtc가 trialDaysChangeUtc 이후)에게 적용되는 체험 기간.
+  trialDays: 30,
+  // trialDaysChangeUtc 이전에 이미 설치한 사용자에게 그대로 유지되는(그랜드파더링) 체험 기간.
+  legacyTrialDays: 90,
+  // 90일 → 30일 정책 변경 시점(UTC). 이 시점 이전에 firstRunUtc가 기록된 사용자는 legacyTrialDays를 적용받는다.
+  trialDaysChangeUtc: "2026-12-12T00:00:00Z",
   reminderWindowDays: 7,
   purchaseUrl: "https://payhip.com/b/bGyCq",
   verifyProxyUrl: "https://outlook-rewrite-license-proxy.smartpac77.workers.dev/verify",
@@ -142,20 +147,24 @@ const LICENSE_CONFIG = {
 
 function evaluateTrialStatus(settings) {
   if (settings.licenseVerified && settings.licenseKey) {
-    return { licensed: true, daysLeft: 0, expired: false, inReminderWindow: false };
+    return { licensed: true, daysLeft: 0, expired: false, inReminderWindow: false, trialDays: LICENSE_CONFIG.trialDays };
   }
 
   if (!settings.firstRunUtc) {
     settings.firstRunUtc = new Date().toISOString();
   }
 
+  const trialDays = new Date(settings.firstRunUtc).getTime() < new Date(LICENSE_CONFIG.trialDaysChangeUtc).getTime()
+    ? LICENSE_CONFIG.legacyTrialDays
+    : LICENSE_CONFIG.trialDays;
+
   const elapsedMs = Date.now() - new Date(settings.firstRunUtc).getTime();
   const elapsedDays = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
-  const daysLeft = Math.max(0, LICENSE_CONFIG.trialDays - elapsedDays);
+  const daysLeft = Math.max(0, trialDays - elapsedDays);
   const expired = daysLeft <= 0;
   const inReminderWindow = !expired && daysLeft <= LICENSE_CONFIG.reminderWindowDays;
 
-  return { licensed: false, daysLeft, expired, inReminderWindow };
+  return { licensed: false, daysLeft, expired, inReminderWindow, trialDays };
 }
 
 async function verifyLicenseKey(key) {
@@ -423,10 +432,17 @@ const CLOSING_PHRASE_PATTERNS = [
 const KOREAN_NAME_SUFFIX_PATTERN = /(올림|드림|드립니다)[.]?$/;
 const MAX_CLOSING_LINE_LENGTH = 40;
 
-function splitTypedClosing(text) {
+// kinds (optional): per-line list-kind array parallel to text.split("\n"),
+// from htmlToPlainTextWithListInfo — sliced in lockstep with `lines` here so
+// list-item tagging survives the closing-phrase cut.
+function splitTypedClosing(text, kinds) {
   const lines = text.split("\n");
-  while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
-  if (lines.length === 0) return { bodyText: text, closingText: null };
+  const lineKinds = kinds ? kinds.slice() : lines.map(() => null);
+  while (lines.length && lines[lines.length - 1].trim() === "") {
+    lines.pop();
+    lineKinds.pop();
+  }
+  if (lines.length === 0) return { bodyText: text, bodyKinds: kinds, closingText: null };
 
   const isShort = (s) => s.length > 0 && s.length <= MAX_CLOSING_LINE_LENGTH;
   const lastLine = lines[lines.length - 1].trim();
@@ -440,15 +456,19 @@ function splitTypedClosing(text) {
     closingLineCount = 1;
   }
 
-  if (closingLineCount === 0) return { bodyText: text, closingText: null };
+  if (closingLineCount === 0) return { bodyText: text, bodyKinds: kinds, closingText: null };
 
   const closingLines = lines.splice(lines.length - closingLineCount, closingLineCount);
-  while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+  lineKinds.splice(lineKinds.length - closingLineCount, closingLineCount);
+  while (lines.length && lines[lines.length - 1].trim() === "") {
+    lines.pop();
+    lineKinds.pop();
+  }
 
   const bodyText = lines.join("\n");
-  if (!bodyText.trim()) return { bodyText: text, closingText: null };
+  if (!bodyText.trim()) return { bodyText: text, bodyKinds: kinds, closingText: null };
 
-  return { bodyText, closingText: closingLines.join("\n") };
+  return { bodyText, bodyKinds: lineKinds, closingText: closingLines.join("\n") };
 }
 
 // Replying/forwarding inserts a quoted-header block ("From: Name
@@ -468,8 +488,12 @@ const FROM_LINE_PATTERN = /^from:\s*.*<[^<>@]+@[^<>]+>/i;
 const SENT_LINE_PATTERN = /^(sent|date):/i;
 const QUOTE_HEADER_LOOKAHEAD = 4;
 
-function splitQuotedThread(text) {
+// kinds (optional): per-line list-kind array parallel to text.split("\n"),
+// from htmlToPlainTextWithListInfo — sliced in lockstep with `lines` here so
+// list-item tagging survives the quoted-thread cut.
+function splitQuotedThread(text, kinds) {
   const lines = text.split("\n");
+  const lineKinds = kinds || lines.map(() => null);
   for (let i = 0; i < lines.length; i++) {
     if (!FROM_LINE_PATTERN.test(lines[i].trim())) continue;
     const windowEnd = Math.min(lines.length, i + 1 + QUOTE_HEADER_LOOKAHEAD);
@@ -477,29 +501,64 @@ function splitQuotedThread(text) {
     if (!hasSentLine) continue;
 
     const mainLines = lines.slice(0, i);
-    while (mainLines.length && mainLines[mainLines.length - 1].trim() === "") mainLines.pop();
+    const mainKinds = lineKinds.slice(0, i);
+    while (mainLines.length && mainLines[mainLines.length - 1].trim() === "") {
+      mainLines.pop();
+      mainKinds.pop();
+    }
     const mainText = mainLines.join("\n");
     const quotedText = lines.slice(i).join("\n");
-    if (!mainText.trim()) return { mainText: text, quotedText: null };
-    return { mainText, quotedText };
+    if (!mainText.trim()) return { mainText: text, mainKinds: kinds, quotedText: null };
+    return { mainText, mainKinds, quotedText };
   }
-  return { mainText: text, quotedText: null };
+  return { mainText: text, mainKinds: kinds, quotedText: null };
 }
 
-function htmlToPlainText(html) {
+// <li> markers (numbers for <ol>, bullets for <ul>) are CSS-generated
+// content, not part of innerText — so a selection/body containing a list
+// loses its numbering the moment it's flattened to plain text, unless we
+// separately record which line came from which kind of list item. Matched
+// by exact trimmed text in document order (best-effort: if a model or the
+// host mangles a line so it no longer matches, that line just falls back
+// to being treated as plain text — never a crash, just the old behavior).
+function htmlToPlainTextWithListInfo(html) {
   const container = document.createElement("div");
   container.style.position = "absolute";
   container.style.left = "-99999px";
   container.style.whiteSpace = "pre-wrap";
   container.innerHTML = html;
   document.body.appendChild(container);
-  const text = container.innerText;
-  document.body.removeChild(container);
+
   // Trim leading/trailing whitespace/newlines so a trailing line break the
   // browser's selection happens to include doesn't become a leading/trailing
   // ⏎ marker the model is told to preserve verbatim (mirrors the Windows
   // add-in's GetTargetRange trim).
-  return normalizeNewlines(text).trim();
+  const text = normalizeNewlines(container.innerText).trim();
+  const lines = text.length ? text.split("\n") : [];
+  const kinds = new Array(lines.length).fill(null);
+
+  const liItems = Array.from(container.querySelectorAll("li"))
+    .map((li) => {
+      const liText = normalizeNewlines(li.innerText || li.textContent || "").trim();
+      if (!liText) return null;
+      const ancestorList = li.closest("ol, ul");
+      // No ol/ul ancestor happens when the host returns a partial-list
+      // selection without its wrapper — default to ordered (numbered lists
+      // are the reported/common case) rather than guessing from CSS.
+      return { text: liText, kind: ancestorList ? ancestorList.tagName.toLowerCase() : "ol" };
+    })
+    .filter(Boolean);
+
+  let liIdx = 0;
+  for (let i = 0; i < lines.length && liIdx < liItems.length; i++) {
+    if (lines[i].trim() === liItems[liIdx].text) {
+      kinds[i] = liItems[liIdx].kind;
+      liIdx++;
+    }
+  }
+
+  document.body.removeChild(container);
+  return { text, kinds };
 }
 
 function getFullBodyText() {
@@ -509,9 +568,10 @@ function getFullBodyText() {
         reject(new Error(fullResult.error?.message || "Could not read message body"));
         return;
       }
-      const { mainText, quotedText } = splitQuotedThread(htmlToPlainText(fullResult.value || ""));
-      const { bodyText, closingText } = splitTypedClosing(mainText);
-      resolve({ scope: "body", text: bodyText, closingText, quotedText });
+      const { text: fullText, kinds: fullKinds } = htmlToPlainTextWithListInfo(fullResult.value || "");
+      const { mainText, mainKinds, quotedText } = splitQuotedThread(fullText, fullKinds);
+      const { bodyText, bodyKinds, closingText } = splitTypedClosing(mainText, mainKinds);
+      resolve({ scope: "body", text: bodyText, lineKinds: bodyKinds, closingText, quotedText });
     });
   });
 }
@@ -531,9 +591,9 @@ function getSelectedOrFullText() {
         reject(new Error(selResult.error?.message || "Could not read selection"));
         return;
       }
-      const selectedText = htmlToPlainText(selResult.value?.data || "");
+      const { text: selectedText, kinds: selectedKinds } = htmlToPlainTextWithListInfo(selResult.value?.data || "");
       if (selectedText.trim().length > 0) {
-        resolve({ scope: "selection", text: selectedText, closingText: null, quotedText: null });
+        resolve({ scope: "selection", text: selectedText, lineKinds: selectedKinds, closingText: null, quotedText: null });
         return;
       }
       getFullBodyText().then(resolve, reject);
@@ -554,12 +614,48 @@ function plainTextToHtml(text) {
   return escaped.replace(/\n/g, "<br>");
 }
 
-function writeRewrittenText(scope, text, closingText, quotedText) {
+// Rebuilds <ol>/<ul> around the lines that were originally list items, so a
+// rewritten numbered/bulleted list doesn't come back as plain <br>-joined
+// text with its numbering/bullets gone entirely. lineKinds is the array
+// htmlToPlainTextWithListInfo produced for the ORIGINAL text, so it only
+// applies positionally when the rewritten text still has the same number of
+// lines (the model is instructed to preserve line breaks exactly via
+// LINE_BREAK_MARKER, so this holds in practice) — otherwise falls back to
+// the old flat <br> behavior rather than guessing a wrong structure.
+function buildRewrittenHtml(text, lineKinds) {
+  const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const lines = normalizeNewlines(text).split("\n");
+  const kinds = lineKinds && lineKinds.length === lines.length ? lineKinds : lines.map(() => null);
+
+  const htmlParts = [];
+  let i = 0;
+  while (i < lines.length) {
+    const kind = kinds[i];
+    if (kind === "ol" || kind === "ul") {
+      const items = [];
+      while (i < lines.length && kinds[i] === kind) {
+        items.push(`<li>${escapeHtml(lines[i])}</li>`);
+        i++;
+      }
+      htmlParts.push(`<${kind}>${items.join("")}</${kind}>`);
+    } else {
+      const plainLines = [];
+      while (i < lines.length && kinds[i] !== "ol" && kinds[i] !== "ul") {
+        plainLines.push(escapeHtml(lines[i]));
+        i++;
+      }
+      htmlParts.push(plainLines.join("<br>"));
+    }
+  }
+  return htmlParts.join("");
+}
+
+function writeRewrittenText(scope, text, lineKinds, closingText, quotedText) {
   return new Promise((resolve, reject) => {
     const coercion = { coercionType: Office.CoercionType.Html };
     const closingHtml = closingText ? "<br><br>" + plainTextToHtml(closingText) : "";
     const quotedHtml = quotedText ? "<br><br>" + plainTextToHtml(quotedText) : "";
-    const html = plainTextToHtml(text) + closingHtml + quotedHtml;
+    const html = buildRewrittenHtml(text, lineKinds) + closingHtml + quotedHtml;
     const callback = (result) => {
       if (result.status === Office.AsyncResultStatus.Succeeded) resolve();
       else reject(new Error(result.error?.message || "Could not write result back"));
@@ -660,7 +756,7 @@ function renderLicenseBanner() {
     message.textContent = "This copy of Rewrite is licensed. Thank you for your support!";
     actions.hidden = true;
   } else if (trialStatus.expired) {
-    message.textContent = "Your 90-day free trial has ended. Enter a license key below to keep using Rewrite, or purchase one first.";
+    message.textContent = `Your ${trialStatus.trialDays}-day free trial has ended. Enter a license key below to keep using Rewrite, or purchase one first.`;
     actions.hidden = false;
   } else if (trialStatus.inReminderWindow) {
     message.textContent = `Your free trial ends in ${trialStatus.daysLeft} day(s). Enjoying Rewrite? Get a lifetime license for just $1.`;
@@ -769,7 +865,7 @@ async function onRewrite(language) {
   setStatus(statusEl, "Reading text…");
 
   try {
-    const { scope, text, closingText, quotedText } = await getSelectedOrFullText();
+    const { scope, text, lineKinds, closingText, quotedText } = await getSelectedOrFullText();
     if (!text || text.trim().length === 0) {
       setStatus(statusEl, "Nothing to rewrite — select some text or write a message first.", "error");
       return;
@@ -790,7 +886,7 @@ async function onRewrite(language) {
     // result.Trim()).
     const rewritten = unmarkLineBreaks(rawRewritten).trim();
 
-    await writeRewrittenText(scope, rewritten, closingText, quotedText);
+    await writeRewrittenText(scope, rewritten, lineKinds, closingText, quotedText);
     setStatus(statusEl, scope === "selection" ? "Selection rewritten." : "Message rewritten.", "success");
   } catch (e) {
     setStatus(statusEl, `Rewrite failed: ${e.message}`, "error");
